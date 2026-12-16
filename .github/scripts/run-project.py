@@ -22,6 +22,8 @@ import tempfile
 
 INSTALL_TIMEOUT = 300
 PROBE_TIMEOUT = 120
+# v3: npm test gets a longer timeout and runs LAST for node repos (see below).
+NODE_TEST_TIMEOUT = 300
 LOG_LIMIT = 3000
 
 
@@ -175,32 +177,36 @@ def try_candidate(cand, today, work_root):
     elif stack == "node":
         pkg = package_json(repo_dir)
         scripts = pkg.get("scripts", {}) or {}
-        if "test" in scripts:
-            rc, _ = run_cmd(["npm", "test"], cwd=repo_dir, timeout=PROBE_TIMEOUT, log=log, label="npm test")
+        # v3: try the cheap probes first -- bin --help, then require('./') --
+        # and npm test last with a longer timeout. The old order ran npm test
+        # first (120s): most top JS repos fail it or time out (e.g. ECC's own
+        # test suite exceeds 120s and only passes via its bin), so a whole
+        # JS slot could fail before the cheap probes were ever tried.
+        bins = pkg.get("bin") or {}
+        if isinstance(bins, str):
+            bins = {os.path.basename(bins): bins}
+        probed = False
+        for name in bins:
+            probed = True
+            rc, _ = run_cmd(["npx", "--no-install", name, "--help"], cwd=repo_dir,
+                            timeout=60, log=log, label="bin --help")
+            if rc == 0:
+                probe_ok = True
+                break
+            problems.append(f"bin {name} --help exit {rc}")
+        if not probe_ok and not probed:
+            rc, _ = run_cmd(["node", "-e", "require('./')"], cwd=repo_dir,
+                            timeout=60, log=log, label="require")
+            if rc == 0:
+                probe_ok = True
+            else:
+                problems.append(f"node require('./') exit {rc}")
+        if not probe_ok and "test" in scripts:
+            rc, _ = run_cmd(["npm", "test"], cwd=repo_dir, timeout=NODE_TEST_TIMEOUT, log=log, label="npm test")
             if rc == 0:
                 probe_ok = True
             else:
                 problems.append(f"npm test exit {rc}")
-        if not probe_ok:
-            bins = pkg.get("bin") or {}
-            if isinstance(bins, str):
-                bins = {os.path.basename(bins): bins}
-            probed = False
-            for name in bins:
-                probed = True
-                rc, _ = run_cmd(["npx", "--no-install", name, "--help"], cwd=repo_dir,
-                                timeout=60, log=log, label="bin --help")
-                if rc == 0:
-                    probe_ok = True
-                    break
-                problems.append(f"bin {name} --help exit {rc}")
-            if not probe_ok and not probed:
-                rc, _ = run_cmd(["node", "-e", "require('./')"], cwd=repo_dir,
-                                timeout=60, log=log, label="require")
-                if rc == 0:
-                    probe_ok = True
-                else:
-                    problems.append(f"node require('./') exit {rc}")
     elif stack == "go":
         rc, _ = run_cmd(["go", "build", "./..."], cwd=repo_dir, timeout=INSTALL_TIMEOUT, log=log, label="go build")
         if rc == 0:

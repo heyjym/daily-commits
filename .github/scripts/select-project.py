@@ -9,8 +9,14 @@ Env:
   TODAY     date YYYY-MM-DD (required)
   SLOT      two-digit slot number 01..10 (default: 01). The type and
             candidate hashes are seeded with "<TODAY>-<SLOT>-type" and
-            "<TODAY>-<SLOT>-pick" so the ten daily slots pick different
-            types and projects.
+            "<TODAY>-<SLOT>-pick-<HOUR>" so the ten daily slots pick
+            different types and projects, and a retry in a later hour
+            tries different candidates instead of re-running the exact
+            same three (a failed slot has no record on disk, so without
+            the hour the next hourly trigger re-picks the same triple
+            and fails identically -- 2026-11-21 slot 02 failed 7 times
+            on Web-Dev-For-Beginners / uptime-kuma / svelte this way).
+            <HOUR> is the current hour in America/New_York.
   GH_TOKEN  GitHub token for the Search API (optional; works unauthenticated
             for a single test, but rate limits are much lower)
 """
@@ -37,6 +43,20 @@ TYPE_TO_LANGUAGE = {
 
 def md5_int(seed: str) -> int:
     return int(hashlib.md5(seed.encode("utf-8")).hexdigest()[:8], 16)
+
+
+def pick_hour() -> str:
+    """Current hour (00-23) in America/New_York, or "" if unavailable.
+
+    Fail-open: "" makes the caller fall back to the old date+slot seed,
+    so a missing tz database can never break selection.
+    """
+    try:
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        return datetime.now(ZoneInfo("America/New_York")).strftime("%H")
+    except Exception:
+        return ""
 
 
 def read_yesterday_type() -> str | None:
@@ -99,6 +119,16 @@ def search_repos(language: str, token: str | None, since: str) -> list[dict]:
 
 
 STACK_FILES = {"package.json", "go.mod", "requirements.txt", "pyproject.toml", "setup.py"}
+
+# v3: repos that repeatedly failed run-project.py's probes (npm install / npm
+# test / require failures, 2026-11-21 slot 02 and 2026-11-26 slot 06).
+# Excluded from the candidate pool. Fail-open: if filtering would empty the
+# pool, the unfiltered list is kept (see main()).
+BLACKLIST = {
+    "microsoft/Web-Dev-For-Beginners",
+    "louislam/uptime-kuma",
+    "sveltejs/svelte",
+}
 
 def has_runnable_stack(full_name: str, token: str | None) -> bool:
     """True if the repo root has a file run-project.py can install from.
@@ -218,6 +248,13 @@ def main() -> None:
         runnable = items
     else:
         print(f"stack filter: {len(runnable)}/{len(items)} candidates runnable")
+    kept = [it for it in runnable if it["full_name"] not in BLACKLIST]
+    if kept:
+        if len(kept) != len(runnable):
+            print(f"blacklist: dropped {len(runnable) - len(kept)} repeat-failure repos")
+        runnable = kept
+    else:
+        print("blacklist would empty the pool; keeping stack-filtered list", file=sys.stderr)
     if language == "python":
         checked = [it for it in runnable if has_runnable_entrypoint(it["full_name"], token)]
         if checked:
@@ -225,7 +262,9 @@ def main() -> None:
             runnable = checked
         else:
             print("entrypoint filter would empty the pool; keeping stack-filtered list", file=sys.stderr)
-    h = md5_int(f"{today}-{slot}-pick")
+    hour = pick_hour()
+    seed = f"{today}-{slot}-pick-{hour}" if hour else f"{today}-{slot}-pick"
+    h = md5_int(seed)
     candidates = []
     for i in range(3):
         item = runnable[(h + i) % len(runnable)]
